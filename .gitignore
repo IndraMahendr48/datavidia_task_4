@@ -1,0 +1,14 @@
+data/
+dataset/
+runs/
+checkpoints/
+submissions/
+cell4_updated.py
+*.pt
+*.pth
+*.zip
+*.csv
+__pycache__/
+*.pyc
+.DS_Store
+.ipynb_checkpoints/
