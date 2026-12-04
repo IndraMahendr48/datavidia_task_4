@@ -11,6 +11,7 @@ Strict compliance:
       - Optional Stage-2 Test Pseudo-Labeling (explicitly permitted per Overview Section 7)
 """
 import argparse
+from concurrent.futures import ProcessPoolExecutor
 import copy
 import json
 import math
@@ -61,6 +62,93 @@ def normalize_image(img_rgb: np.ndarray) -> torch.Tensor:
     return torch.from_numpy(x.transpose(2, 0, 1)).contiguous()
 
 
+def _build_one_cache(task):
+    """Worker function: decode image + RLE masks once and save atomic compressed .npz."""
+    img_path, segs, cache_path, max_side, jpg_q = task
+    if os.path.exists(cache_path):
+        return 0
+    exp_hw = tuple(segs[0]["segmentation"]["size"]) if segs else None
+    im = load_rgb_image(img_path, expected_hw=exp_hw)
+    h, w = im.shape[:2]
+    pan, id2cat = segments_to_panoptic(segs, h, w)
+
+    if max_side > 0 and max(h, w) > max_side:
+        scale = float(max_side) / float(max(h, w))
+        nh = max(32, int(round(h * scale)))
+        nw = max(32, int(round(w * scale)))
+        im = cv2.resize(im, (nw, nh), interpolation=cv2.INTER_AREA)
+        pan = cv2.resize(pan, (nw, nh), interpolation=cv2.INTER_NEAREST)
+        present = set(np.unique(pan).tolist())
+        id2cat = {k: v for k, v in id2cat.items() if k in present}
+
+    ok, buf = cv2.imencode(
+        ".jpg",
+        cv2.cvtColor(im, cv2.COLOR_RGB2BGR),
+        [int(cv2.IMWRITE_JPEG_QUALITY), int(jpg_q)],
+    )
+    if not ok:
+        raise RuntimeError(f"Failed to JPEG-encode {img_path}")
+
+    pan_out = pan.astype(np.int16) if int(pan.max()) < 32767 else pan.astype(np.int32)
+    pairs = (
+        np.array(list(id2cat.items()), dtype=np.int32)
+        if id2cat
+        else np.zeros((0, 2), dtype=np.int32)
+    )
+    tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+    with open(tmp_path, "wb") as f:
+        np.savez_compressed(f, img_jpg=buf, pan=pan_out, pairs=pairs)
+    os.replace(tmp_path, cache_path)
+    return 1
+
+
+def prepare_ssd_cache(records, cache_subdir: str, max_side: int = 1280, jpg_q: int = 96, tag: str = "train"):
+    """Build reusable SSD cache (decoded RGB + panoptic ID map) once before training."""
+    os.makedirs(cache_subdir, exist_ok=True)
+    tasks = []
+    for rec in records:
+        cpath = os.path.join(cache_subdir, f"{rec['image_id']}.npz")
+        rec["cache_path"] = cpath
+        if not os.path.exists(cpath):
+            tasks.append((rec["img_path"], rec["segs"], cpath, max_side, jpg_q))
+
+    if not tasks:
+        print(f"[Cache:{tag}] Reusing {len(records)} cached files in {cache_subdir}", flush=True)
+        return
+
+    t0 = time.time()
+    n_workers = min(len(tasks), max(1, min(6, (os.cpu_count() or 2))))
+    print(f"[Cache:{tag}] Building {len(tasks)}/{len(records)} files -> {cache_subdir} (max_side={max_side}, workers={n_workers})...", flush=True)
+    if n_workers > 1:
+        with ProcessPoolExecutor(max_workers=n_workers) as ex:
+            for done, _ in enumerate(ex.map(_build_one_cache, tasks, chunksize=4), start=1):
+                if done % 100 == 0 or done == len(tasks):
+                    print(f"  [Cache:{tag}] {done}/{len(tasks)} ({time.time() - t0:.1f}s)", flush=True)
+    else:
+        for done, t in enumerate(tasks, start=1):
+            _build_one_cache(t)
+            if done % 100 == 0 or done == len(tasks):
+                print(f"  [Cache:{tag}] {done}/{len(tasks)} ({time.time() - t0:.1f}s)", flush=True)
+
+
+def load_cached_sample(rec):
+    """Load (img_rgb, pan_int32, id2cat) from SSD cache if available, else decode raw."""
+    cpath = rec.get("cache_path")
+    if cpath and os.path.exists(cpath):
+        with np.load(cpath) as z:
+            bgr = cv2.imdecode(z["img_jpg"], cv2.IMREAD_COLOR)
+            im = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            pan = z["pan"].astype(np.int32)
+            pairs = z["pairs"]
+            id2cat = {int(k): int(v) for k, v in pairs.tolist()} if pairs.size > 0 else {}
+        return im, pan, id2cat
+    exp_hw = tuple(rec["segs"][0]["segmentation"]["size"]) if rec["segs"] else None
+    im = load_rgb_image(rec["img_path"], expected_hw=exp_hw)
+    h, w = im.shape[:2]
+    pan, id2cat = segments_to_panoptic(rec["segs"], h, w)
+    return im, pan, id2cat
+
+
 def panoptic_to_m2f_targets(pan: np.ndarray, id2cat: dict, min_px: int = 8, max_masks: int = 140):
     """Convert panoptic id map (H, W) -> (mask_labels [N, H, W] float32, class_labels [N] int64).
     Caps very dense mosaic crops at max_masks (keeping Stuff + rarer classes + largest masks)
@@ -101,12 +189,7 @@ class PanopticTrainDataset(Dataset):
         return len(self.records)
 
     def _load_one(self, idx):
-        rec = self.records[idx]
-        exp_hw = tuple(rec["segs"][0]["segmentation"]["size"]) if rec["segs"] else None
-        im = load_rgb_image(rec["img_path"], expected_hw=exp_hw)
-        h, w = im.shape[:2]
-        pan, id2cat = segments_to_panoptic(rec["segs"], h, w)
-        return im, pan, id2cat
+        return load_cached_sample(self.records[idx])
 
     def __getitem__(self, idx):
         rng = random.Random(self.seed + idx * 1009 + int(time.time() * 1000) % 100000)
@@ -344,10 +427,7 @@ def evaluate_dual_pq(model, val_records, eval_size, dev, amp_dtype):
     per_c_corr = {1: [], 2: [], 3: [], 4: []}
 
     for idx, rec in enumerate(val_records):
-        exp_hw = tuple(rec["segs"][0]["segmentation"]["size"]) if rec["segs"] else None
-        im = load_rgb_image(rec["img_path"], expected_hw=exp_hw)
-        h, w = im.shape[:2]
-        gt_pan, gt_id2cat = segments_to_panoptic(rec["segs"], h, w)
+        im, gt_pan, gt_id2cat = load_cached_sample(rec)
 
         # 1) Clean Val
         p_pan, p_id2cat = predict_single_panoptic(model, im, eval_size=eval_size, dev=dev, amp_dtype=amp_dtype)
@@ -396,6 +476,9 @@ def main():
     # Optional Stage-2 Self-Training (Pseudo-Labeling on 401 test images per Overview Section 7)
     ap.add_argument("--pseudo_csv", default=None)
     ap.add_argument("--pseudo_img_dir", default=None)
+    # SSD Pre-Cache (eliminates repeated 12MP JPEG + RLE decode bottleneck -> 3-4x faster epochs!)
+    ap.add_argument("--cache_dir", default="/content/cache_task4" if os.path.isdir("/content") else "")
+    ap.add_argument("--cache_max_side", type=int, default=1280)
     args = ap.parse_args()
 
     os.makedirs(args.out, exist_ok=True)
@@ -425,7 +508,7 @@ def main():
             train_records.append(rec)
 
     # Optional Stage-2 Test Pseudo-Labels added strictly to TRAIN fold only (never val!)
-    n_pseudo = 0
+    pseudo_records = []
     if args.pseudo_csv and os.path.exists(args.pseudo_csv):
         p_dir = args.pseudo_img_dir or os.path.join(args.data_dir, "test", "images")
         pdf = pd.read_csv(args.pseudo_csv)
@@ -433,12 +516,40 @@ def main():
             segs = json.loads(row["segments"])
             if not segs:
                 continue
-            train_records.append({
+            pseudo_records.append({
                 "image_id": row["image_id"],
                 "img_path": find_image_path(p_dir, row["image_id"]),
                 "segs": segs,
             })
-            n_pseudo += 1
+    n_pseudo = len(pseudo_records)
+
+    # Build/reuse fast SSD cache BEFORE initializing CUDA (safe for multiprocess workers!)
+    cache_root = args.cache_dir.strip() if args.cache_dir else os.path.join(args.data_dir, "_cache_task4")
+    if cache_root and cache_root.lower() != "none":
+        gt_cache_dir = os.path.join(cache_root, f"gt_{args.cache_max_side}")
+        prepare_ssd_cache(
+            train_records + val_records,
+            gt_cache_dir,
+            max_side=args.cache_max_side,
+            jpg_q=96,
+            tag="gt",
+        )
+        if pseudo_records:
+            p_sz = os.path.getsize(args.pseudo_csv)
+            p_tag = f"pseudo_{p_sz}_{args.cache_max_side}"
+            prepare_ssd_cache(
+                pseudo_records,
+                os.path.join(cache_root, p_tag),
+                max_side=args.cache_max_side,
+                jpg_q=96,
+                tag="pseudo",
+            )
+
+    train_records = train_records + pseudo_records
+    # Free raw JSON segment lists from RAM once cached on SSD
+    for rec in train_records + val_records:
+        if rec.get("cache_path") and os.path.exists(rec["cache_path"]):
+            rec["segs"] = []
 
     print(
         f"[Fold {args.fold}] train={len(train_records)} (pseudo={n_pseudo}) | val={len(val_records)} | model={args.model_name}",
@@ -501,6 +612,7 @@ def main():
         collate_fn=collate_m2f,
         pin_memory=use_cuda,
         drop_last=True,
+        persistent_workers=(args.workers > 0),
     )
 
     total_opt_steps = max(1, (len(dl) // args.grad_accum) * args.epochs)
