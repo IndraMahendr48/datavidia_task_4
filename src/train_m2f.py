@@ -13,6 +13,7 @@ Strict compliance:
 import argparse
 from concurrent.futures import ProcessPoolExecutor
 import copy
+import hashlib
 import json
 import math
 import os
@@ -28,17 +29,25 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
-from transformers import Mask2FormerForUniversalSegmentation
 
 sys.path.insert(0, os.path.dirname(__file__))
 from augment import (  # noqa: E402
     apply_geometric_lsj,
     apply_photometric_corruptions,
+    apply_test_corruptions,
     apply_val_corruption,
     make_mosaic_2x2,
 )
 from folds import build_folds, find_image_path  # noqa: E402
 from metrics import compute_image_pq, segments_to_panoptic  # noqa: E402
+from models import (  # noqa: E402,F401
+    MODEL_REVISIONS,
+    backbone_param_names,
+    build_model,
+    freeze_backbone,
+    input_size_fixed,
+)
+from models import forward as model_forward  # noqa: E402
 
 IMAGENET_MEAN = np.array([0.485, 0.456, 0.406], dtype=np.float32)
 IMAGENET_STD = np.array([0.229, 0.224, 0.225], dtype=np.float32)
@@ -149,11 +158,16 @@ def load_cached_sample(rec):
     return im, pan, id2cat
 
 
-def panoptic_to_m2f_targets(pan: np.ndarray, id2cat: dict, min_px: int = 8, max_masks: int = 140):
-    """Convert panoptic id map (H, W) -> (mask_labels [N, H, W] float32, class_labels [N] int64).
+def panoptic_to_m2f_targets(pan: np.ndarray, id2cat: dict, min_px: int = 8, max_masks: int = 140, stride: int = 1):
+    """Convert panoptic id map (H, W) -> (mask_labels [N, H/stride, W/stride] float32, class_labels [N] int64).
     Caps very dense mosaic crops at max_masks (keeping Stuff + rarer classes + largest masks)
-    to prevent Hungarian matcher VRAM spikes on 24GB GPUs.
+    to prevent Hungarian matcher VRAM spikes. The losses sample points at normalised coordinates,
+    so stride-2 targets (still 2x the 1/4-resolution mask logits) cost 4x less memory.
     """
+    if stride > 1:
+        hh, ww = pan.shape
+        pan = cv2.resize(pan.astype(np.int32), (max(1, ww // stride), max(1, hh // stride)), interpolation=cv2.INTER_NEAREST)
+        min_px = max(1, min_px // (stride * stride))
     items = []
     uniq = np.unique(pan)
     for sid in uniq:
@@ -179,11 +193,13 @@ def panoptic_to_m2f_targets(pan: np.ndarray, id2cat: dict, min_px: int = 8, max_
 
 
 class PanopticTrainDataset(Dataset):
-    def __init__(self, records, img_size=768, mosaic_prob=0.22, seed=42):
+    def __init__(self, records, img_size=768, mosaic_prob=0.22, aug="test", max_masks=140, target_stride=1):
         self.records = records  # list of dicts: {image_id, img_path, segs}
         self.img_size = img_size
         self.mosaic_prob = mosaic_prob
-        self.seed = seed
+        self.aug = aug
+        self.max_masks = max_masks
+        self.target_stride = target_stride
 
     def __len__(self):
         return len(self.records)
@@ -192,7 +208,8 @@ class PanopticTrainDataset(Dataset):
         return load_cached_sample(self.records[idx])
 
     def __getitem__(self, idx):
-        rng = random.Random(self.seed + idx * 1009 + int(time.time() * 1000) % 100000)
+        # torch RNG is seeded per DataLoader worker from the loader's generator (no wall-clock seeding)
+        rng = random.Random(int(torch.randint(0, 2**31 - 1, (1,)).item()))
         np_rng = np.random.default_rng(rng.randrange(1 << 30))
 
         if self.mosaic_prob > 0 and len(self.records) >= 4 and rng.random() < self.mosaic_prob:
@@ -214,13 +231,17 @@ class PanopticTrainDataset(Dataset):
                 img = cv2.resize(img, (self.img_size, self.img_size), interpolation=cv2.INTER_LINEAR)
                 pan = cv2.resize(pan.astype(np.int32), (self.img_size, self.img_size), interpolation=cv2.INTER_NEAREST)
 
-        img = apply_photometric_corruptions(img, rng, np_rng)
+        if self.aug == "test":
+            img = apply_test_corruptions(img, rng, np_rng)
+        else:
+            img = apply_photometric_corruptions(img, rng, np_rng)
         pixel_values = normalize_image(img)
         pixel_mask = torch.ones((self.img_size, self.img_size), dtype=torch.int64)
-        mask_labels, class_labels = panoptic_to_m2f_targets(pan, id2cat, min_px=4)
+        mask_labels, class_labels = panoptic_to_m2f_targets(pan, id2cat, min_px=4, max_masks=self.max_masks,
+                                                            stride=self.target_stride)
         if mask_labels.shape[0] == 0:
             # Ultimate safety fallback: ensure at least 1 valid target mask for Hungarian matcher
-            mask_labels, class_labels = panoptic_to_m2f_targets(pan, id2cat, min_px=1)
+            mask_labels, class_labels = panoptic_to_m2f_targets(pan, id2cat, min_px=1, max_masks=self.max_masks)
         return pixel_values, pixel_mask, mask_labels, class_labels
 
 
@@ -232,35 +253,37 @@ def collate_m2f(batch):
     return pixel_values, pixel_mask, mask_labels, class_labels
 
 
-def build_mask2former(model_name: str, num_queries: int = 200):
-    """Load pure-vision Mask2Former and optionally expand queries from 100 -> num_queries."""
-    model = Mask2FormerForUniversalSegmentation.from_pretrained(
-        model_name,
-        num_labels=4,
-        ignore_mismatched_sizes=True,
-    )
-    # Expand query embeddings if requested (helps dense rooms with >100 instances)
-    old_q = model.config.num_queries
-    if num_queries > old_q:
-        dec = model.model.transformer_module
-        if hasattr(dec, "queries_features") and hasattr(dec, "queries_embedder"):
-            for attr in ("queries_features", "queries_embedder"):
-                emb = getattr(dec, attr)
-                d = emb.weight.shape[1]
-                new_emb = nn.Embedding(num_queries, d)
-                with torch.no_grad():
-                    new_emb.weight[:old_q].copy_(emb.weight)
-                    reps = (num_queries - old_q + old_q - 1) // old_q
-                    extra = emb.weight.repeat(reps, 1)[: num_queries - old_q]
-                    new_emb.weight[old_q:].copy_(extra + 0.01 * torch.randn_like(extra))
-                setattr(dec, attr, new_emb)
-            model.config.num_queries = num_queries
-            if hasattr(dec, "num_queries"):
-                dec.num_queries = num_queries
-            print(f"Expanded Mask2Former queries: {old_q} -> {num_queries}", flush=True)
-        else:
-            print(f"Warning: could not locate query embeddings to expand; keeping num_queries={old_q}", flush=True)
-    return model
+def build_mask2former(model_name: str, num_queries: int = 200, mapping=None, pretrained: bool = True):
+    """Kept for older callers: see models.build_model (Mask2Former or EoMT, optional grouped ADE head)."""
+    return build_model(model_name, mapping=mapping, num_queries=num_queries, pretrained=pretrained)
+
+
+def run_model(model, img_rgb: np.ndarray, eval_size: int, dev: str, amp_dtype):
+    """One forward pass. Returns class probs (Q, 5) and sigmoid masks (Q, Hm, Wm) that cover exactly
+    `img_rgb` (EoMT runs on a fixed square canvas, so its padding is cropped away)."""
+    h, w = img_rgb.shape[:2]
+    fixed = input_size_fixed(model)
+    if fixed:
+        s = fixed / max(h, w)
+        nh, nw = max(1, int(round(h * s))), max(1, int(round(w * s)))
+        canvas = np.zeros((fixed, fixed, 3), dtype=np.uint8)
+        canvas[:nh, :nw] = cv2.resize(img_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        x, ph, pw = canvas, fixed, fixed
+    else:
+        s = eval_size / max(h, w)
+        nh = max(32, int(round(h * s / 32)) * 32)
+        nw = max(32, int(round(w * s / 32)) * 32)
+        x = cv2.resize(img_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        ph, pw = nh, nw
+    pdt = next(model.parameters()).dtype
+    pv = normalize_image(x)[None].to(device=dev, dtype=pdt)
+    with torch.autocast("cuda", dtype=amp_dtype, enabled=dev.startswith("cuda")):
+        out = model_forward(model, pv)
+    cls_probs = F.softmax(out.class_queries_logits[0].float(), dim=-1)
+    ml = out.masks_queries_logits[0].float()
+    hm, wm = ml.shape[-2:]
+    ml = ml[:, : max(1, int(round(nh * hm / ph))), : max(1, int(round(nw * wm / pw)))]
+    return cls_probs, ml.sigmoid()
 
 
 class ModelEMA:
@@ -298,10 +321,6 @@ def predict_single_panoptic(
     to avoid 10GB+ VRAM spikes on 3000x4000 high-res images.
     """
     h, w = img_rgb.shape[:2]
-    scale = eval_size / max(h, w)
-    nh = max(32, int(round(h * scale / 32)) * 32)
-    nw = max(32, int(round(w * scale / 32)) * 32)
-    im_r = cv2.resize(img_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
 
     # Work at capped resolution (longest side <= 1024) for fast/low-RAM fusion, then upscale panoptic map to (h, w)
     work_scale = min(1.0, 1024.0 / max(h, w))
@@ -310,19 +329,15 @@ def predict_single_panoptic(
     area_scale = (wh * ww) / float(max(1, h * w))
     w_min_area = [max(4, int(round(a * area_scale))) for a in min_area]
 
-    views = [(im_r, False)]
+    views = [(img_rgb, False)]
     if hflip_tta:
-        views.append((np.ascontiguousarray(im_r[:, ::-1]), True))
+        views.append((np.ascontiguousarray(img_rgb[:, ::-1]), True))
 
     stuff_prob_acc = np.zeros((wh, ww), dtype=np.float32)
     thing_cands = []
 
     for v_img, is_flip in views:
-        pv = normalize_image(v_img)[None].to(dev)
-        with torch.autocast("cuda", dtype=amp_dtype, enabled=dev.startswith("cuda")):
-            out = model(pixel_values=pv)
-        cls_probs = F.softmax(out.class_queries_logits[0].float(), dim=-1)  # (Q, 5)
-        mask_low = out.masks_queries_logits[0].float().sigmoid()            # (Q, Hm, Wm)
+        cls_probs, mask_low = run_model(model, v_img, eval_size, dev, amp_dtype)  # (Q, 5), (Q, Hm, Wm)
 
         # 1) Stuff Class 1 (index 0): aggregate at low resolution FIRST, then interpolate 1 single map!
         c0_prob = cls_probs[:, 0]
@@ -426,6 +441,7 @@ def evaluate_dual_pq(model, val_records, eval_size, dev, amp_dtype):
     clean_pqs, corr_pqs = [], []
     per_c_corr = {1: [], 2: [], 3: [], 4: []}
 
+    n_val = len(val_records)
     for idx, rec in enumerate(val_records):
         im, gt_pan, gt_id2cat = load_cached_sample(rec)
 
@@ -434,7 +450,11 @@ def evaluate_dual_pq(model, val_records, eval_size, dev, amp_dtype):
         pq_c, _ = compute_image_pq(p_pan, p_id2cat, gt_pan, gt_id2cat)
         clean_pqs.append(pq_c)
 
-        # 2) Corrupted Val (test-matched corruptions)
+        # 2) Corrupted Val (test-matched corruptions); every 5th image becomes a 1024x1024 mosaic of
+        #    4 val photos, like the ~20% mosaics in the test set
+        if idx % 5 == 4 and n_val >= 4:
+            samples = [load_cached_sample(val_records[(idx + k) % n_val]) for k in range(4)]
+            im, gt_pan, gt_id2cat = make_mosaic_2x2(samples, 1024, random.Random(30000 + idx))
         c_im, c_gt_pan = apply_val_corruption(im, gt_pan, idx)
         cp_pan, cp_id2cat = predict_single_panoptic(model, c_im, eval_size=eval_size, dev=dev, amp_dtype=amp_dtype)
         pq_corr, pc_dict = compute_image_pq(cp_pan, cp_id2cat, c_gt_pan, gt_id2cat)
@@ -468,11 +488,23 @@ def main():
     ap.add_argument("--backbone_lr_mult", type=float, default=0.1)
     ap.add_argument("--weight_decay", type=float, default=0.05)
     ap.add_argument("--mosaic_prob", type=float, default=0.22)
+    ap.add_argument("--aug", choices=["test", "v1"], default="test",
+                    help="test: corruption pipeline calibrated on the test images; v1: original pipeline")
     ap.add_argument("--eval_every", type=int, default=3)
     ap.add_argument("--workers", type=int, default=2)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="runs/m2f_ade_f0")
     ap.add_argument("--resume", default=None)
+    ap.add_argument("--mapping", default=None,
+                    help="ADE label -> task class JSON (runs/zs/m2f/mapping.json); keeps the pretrained classifier as a grouped head")
+    ap.add_argument("--freeze_backbone", type=int, default=-1,
+                    help="-1 train everything; 0 freeze the image encoder; k>0 keep its last k stages/blocks trainable")
+    ap.add_argument("--ema_decay", type=float, default=0.995, help="0 disables EMA (saves one model copy of VRAM)")
+    ap.add_argument("--frozen_bf16", type=int, default=1, help="store frozen encoder weights in bf16 (VRAM saver)")
+    ap.add_argument("--max_masks", type=int, default=140, help="cap on target segments per training crop")
+    ap.add_argument("--target_stride", type=int, default=1, help="build target masks at 1/stride resolution (VRAM saver)")
+    ap.add_argument("--train_points", type=int, default=0, help="points sampled per mask in loss/matcher (0 = model default 12544)")
+    ap.add_argument("--eval_max", type=int, default=0, help="evaluate on at most N val images (0 = all)")
     # Optional Stage-2 Self-Training (Pseudo-Labeling on 401 test images per Overview Section 7)
     ap.add_argument("--pseudo_csv", default=None)
     ap.add_argument("--pseudo_img_dir", default=None)
@@ -535,8 +567,9 @@ def main():
             tag="gt",
         )
         if pseudo_records:
-            p_sz = os.path.getsize(args.pseudo_csv)
-            p_tag = f"pseudo_{p_sz}_{args.cache_max_side}"
+            with open(args.pseudo_csv, "rb") as f:
+                p_hash = hashlib.md5(f.read()).hexdigest()[:12]
+            p_tag = f"pseudo_{p_hash}_{args.cache_max_side}"
             prepare_ssd_cache(
                 pseudo_records,
                 os.path.join(cache_root, p_tag),
@@ -567,25 +600,33 @@ def main():
         torch.backends.cuda.matmul.allow_tf32 = True
         torch.backends.cudnn.allow_tf32 = True
 
-    model = build_mask2former(args.model_name, num_queries=args.num_queries).to(dev)
-    ema = ModelEMA(model, decay=0.995)
+    mapping = json.load(open(args.mapping)) if args.mapping else None
+    model = build_model(args.model_name, mapping=mapping, num_queries=args.num_queries)
+    fixed = input_size_fixed(model)
+    if fixed and args.img_size != fixed:
+        print(f"EoMT needs {fixed}x{fixed} inputs: img_size {args.img_size} -> {fixed}", flush=True)
+        args.img_size = fixed
+    if args.freeze_backbone >= 0:
+        freeze_backbone(model, keep_last=args.freeze_backbone,
+                        frozen_dtype=torch.bfloat16 if (args.frozen_bf16 and amp_dtype == torch.bfloat16) else None)
+    if args.train_points > 0:
+        model.criterion.num_points = args.train_points
+        model.criterion.matcher.num_points = args.train_points
+    model = model.to(dev)
+    ema = ModelEMA(model, decay=args.ema_decay) if args.ema_decay > 0 else None
 
+    bb_names = backbone_param_names(model)
     backbone_params, head_params = [], []
     for name, p in model.named_parameters():
         if not p.requires_grad:
             continue
-        if "pixel_level_module.encoder" in name or "backbone" in name:
-            backbone_params.append(p)
-        else:
-            head_params.append(p)
+        (backbone_params if name in bb_names else head_params).append(p)
 
-    opt = torch.optim.AdamW(
-        [
-            {"params": backbone_params, "lr": args.lr * args.backbone_lr_mult},
-            {"params": head_params, "lr": args.lr},
-        ],
-        weight_decay=args.weight_decay,
-    )
+    groups = []
+    if backbone_params:
+        groups.append({"params": backbone_params, "lr": args.lr * args.backbone_lr_mult, "lr_base": args.lr * args.backbone_lr_mult})
+    groups.append({"params": head_params, "lr": args.lr, "lr_base": args.lr})
+    opt = torch.optim.AdamW(groups, weight_decay=args.weight_decay)
     scaler = torch.amp.GradScaler("cuda", enabled=use_cuda and amp_dtype == torch.float16)
 
     start_epoch = 0
@@ -594,7 +635,7 @@ def main():
     if args.resume and os.path.exists(args.resume):
         ckpt = torch.load(args.resume, map_location=dev, weights_only=False)
         model.load_state_dict(ckpt["model"])
-        if "ema" in ckpt:
+        if ema is not None and "ema" in ckpt:
             ema.ema.load_state_dict(ckpt["ema"])
         if "opt" in ckpt:
             opt.load_state_dict(ckpt["opt"])
@@ -603,7 +644,8 @@ def main():
         global_step = int(ckpt.get("global_step", 0))
         print(f"Resumed from {args.resume}: epoch={start_epoch} best_score={best_score:.4f}", flush=True)
 
-    ds = PanopticTrainDataset(train_records, img_size=args.img_size, mosaic_prob=args.mosaic_prob, seed=args.seed)
+    ds = PanopticTrainDataset(train_records, img_size=args.img_size, mosaic_prob=args.mosaic_prob, aug=args.aug,
+                              max_masks=args.max_masks, target_stride=args.target_stride)
     dl = DataLoader(
         ds,
         batch_size=args.bs,
@@ -613,6 +655,7 @@ def main():
         pin_memory=use_cuda,
         drop_last=True,
         persistent_workers=(args.workers > 0),
+        generator=torch.Generator().manual_seed(args.seed + start_epoch),
     )
 
     total_opt_steps = max(1, (len(dl) // args.grad_accum) * args.epochs)
@@ -624,8 +667,8 @@ def main():
         else:
             prog = min(1.0, (step - warm_steps) / max(1, total_opt_steps - warm_steps))
             mult = 0.05 + 0.95 * 0.5 * (1.0 + math.cos(math.pi * prog))
-        opt.param_groups[0]["lr"] = args.lr * args.backbone_lr_mult * mult
-        opt.param_groups[1]["lr"] = args.lr * mult
+        for g in opt.param_groups:
+            g["lr"] = g["lr_base"] * mult
 
     log = open(os.path.join(args.out, "log.txt"), "a")
     t0 = time.time()
@@ -643,12 +686,7 @@ def main():
             c_lbls = [c.to(dev, non_blocking=True) for c in c_lbls]
 
             with torch.autocast("cuda", dtype=amp_dtype, enabled=use_cuda):
-                out = model(
-                    pixel_values=pv,
-                    pixel_mask=pm,
-                    mask_labels=m_lbls,
-                    class_labels=c_lbls,
-                )
+                out = model_forward(model, pv, pixel_mask=pm, mask_labels=m_lbls, class_labels=c_lbls)
                 loss = out.loss / float(args.grad_accum)
 
             if torch.isnan(loss) or torch.isinf(loss):
@@ -675,59 +713,58 @@ def main():
                     opt.step()
                 opt.zero_grad(set_to_none=True)
                 global_step += 1
-                ema.update(model, global_step)
+                if ema is not None:
+                    ema.update(model, global_step)
 
         avg_loss = ep_loss / max(1, n_batches)
-        msg = f"Epoch {epoch + 1:02d}/{args.epochs} | loss={avg_loss:.4f} | lr={opt.param_groups[1]['lr']:.2e} | {time.time() - t0:.0f}s"
+        msg = f"Epoch {epoch + 1:02d}/{args.epochs} | loss={avg_loss:.4f} | lr={opt.param_groups[-1]['lr']:.2e} | {time.time() - t0:.0f}s"
         print(msg, flush=True)
         log.write(msg + "\n")
         log.flush()
 
+        meta = {"model_name": args.model_name, "num_queries": args.num_queries, "mapping": mapping}
         is_last = (epoch + 1) == args.epochs
         if (epoch + 1) % args.eval_every == 0 or is_last:
             if use_cuda:
                 torch.cuda.empty_cache()
-            m_raw = evaluate_dual_pq(model, val_records, args.eval_size, dev, amp_dtype)
-            m_ema = evaluate_dual_pq(ema.ema, val_records, args.eval_size, dev, amp_dtype)
-            use_ema = m_ema["pq_blend"] >= m_raw["pq_blend"]
-            m = m_ema if use_ema else m_raw
-            tag = "ema" if use_ema else "raw"
-            ev_msg = (
-                f"EVAL ep {epoch + 1:02d} [{tag}] "
-                f"pq_corr={m['pq_corr']:.4f} pq_clean={m['pq_clean']:.4f} blend={m['pq_blend']:.4f} "
-                f"| c1={m['c1_corr']:.3f} c2={m['c2_corr']:.3f} c3={m['c3_corr']:.3f} c4={m['c4_corr']:.3f}"
-            )
-            print(ev_msg, flush=True)
-            log.write(ev_msg + "\n")
-            log.flush()
+            if val_records:
+                ev_recs = val_records[: args.eval_max] if args.eval_max > 0 else val_records
+                m_raw = evaluate_dual_pq(model, ev_recs, args.eval_size, dev, amp_dtype)
+                m_ema = evaluate_dual_pq(ema.ema, ev_recs, args.eval_size, dev, amp_dtype) if ema is not None else None
+                use_ema = m_ema is not None and m_ema["pq_blend"] >= m_raw["pq_blend"]
+                m = m_ema if use_ema else m_raw
+                tag = "ema" if use_ema else "raw"
+                ev_msg = (
+                    f"EVAL ep {epoch + 1:02d} [{tag}] "
+                    f"pq_corr={m['pq_corr']:.4f} pq_clean={m['pq_clean']:.4f} blend={m['pq_blend']:.4f} "
+                    f"| c1={m['c1_corr']:.3f} c2={m['c2_corr']:.3f} c3={m['c3_corr']:.3f} c4={m['c4_corr']:.3f}"
+                )
+                print(ev_msg, flush=True)
+                log.write(ev_msg + "\n")
+                log.flush()
+
+                # best.pt first: last.pt must carry the updated best_score for --resume
+                if m["pq_blend"] > best_score:
+                    best_score = m["pq_blend"]
+                    best_sd = ema.ema.state_dict() if use_ema else model.state_dict()
+                    torch.save({"model": best_sd, "epoch": epoch + 1, "metrics": m, **meta},
+                               os.path.join(args.out, "best.pt"))
 
             torch.save(
                 {
                     "model": model.state_dict(),
-                    "ema": ema.ema.state_dict(),
+                    "ema": ema.ema.state_dict() if ema is not None else None,
                     "opt": opt.state_dict(),
                     "epoch": epoch + 1,
                     "global_step": global_step,
                     "best_score": best_score,
-                    "model_name": args.model_name,
-                    "num_queries": args.num_queries,
+                    **meta,
                 },
                 os.path.join(args.out, "last.pt"),
             )
-
-            if m["pq_blend"] > best_score:
-                best_score = m["pq_blend"]
-                best_sd = ema.ema.state_dict() if use_ema else model.state_dict()
-                torch.save(
-                    {
-                        "model": best_sd,
-                        "model_name": args.model_name,
-                        "num_queries": args.num_queries,
-                        "epoch": epoch + 1,
-                        "metrics": m,
-                    },
-                    os.path.join(args.out, "best.pt"),
-                )
+            if not val_records:  # full-data run: the deliverable is the (EMA) weights of the latest epoch
+                final_sd = ema.ema.state_dict() if ema is not None else model.state_dict()
+                torch.save({"model": final_sd, "epoch": epoch + 1, **meta}, os.path.join(args.out, "final.pt"))
 
     json.dump(vars(args), open(os.path.join(args.out, "args.json"), "w"), indent=2)
     log.close()

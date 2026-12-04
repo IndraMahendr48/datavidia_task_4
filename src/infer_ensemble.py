@@ -13,6 +13,7 @@ Usage:
 import argparse
 import json
 import os
+import re
 import sys
 import time
 
@@ -31,14 +32,16 @@ from metrics import (  # noqa: E402
     segments_to_panoptic,
     validate_submission,
 )
-from train_m2f import build_mask2former, load_rgb_image, normalize_image  # noqa: E402
+from train_m2f import build_mask2former, load_rgb_image, run_model  # noqa: E402
 
 
 def load_models(ckpt_paths, dev, amp_dtype=torch.bfloat16):
     models = []
     for p in ckpt_paths:
         ckpt = torch.load(p, map_location="cpu", weights_only=False)
-        m = build_mask2former(ckpt["model_name"], num_queries=ckpt.get("num_queries", 200))
+        mapping = ckpt.get("mapping")
+        m = build_mask2former(ckpt["model_name"], num_queries=ckpt.get("num_queries", 200),
+                              mapping=mapping, pretrained=mapping is None)
         m.load_state_dict(ckpt["model"])
         if dev.startswith("cuda"):
             m = m.to(device=dev, dtype=amp_dtype)
@@ -81,21 +84,14 @@ def extract_ensemble_raw(
     thing_pool = []
 
     for sc, do_hflip, do_rot180 in tta_specs:
-        s = sc / max(h, w)
-        nh = max(32, int(round(h * s / 32)) * 32)
-        nw = max(32, int(round(w * s / 32)) * 32)
-        im_v = cv2.resize(img_rgb, (nw, nh), interpolation=cv2.INTER_LINEAR)
+        im_v = img_rgb
         if do_hflip:
             im_v = np.ascontiguousarray(im_v[:, ::-1])
         if do_rot180:
             im_v = np.ascontiguousarray(im_v[::-1, ::-1])
-        pv = normalize_image(im_v)[None].to(device=dev, dtype=amp_dtype if dev.startswith("cuda") else torch.float32)
 
         for model in models:
-            with torch.autocast("cuda", dtype=amp_dtype, enabled=dev.startswith("cuda")):
-                out = model(pixel_values=pv)
-            cls_probs = F.softmax(out.class_queries_logits[0].float(), dim=-1)  # (Q, 5)
-            mask_low = out.masks_queries_logits[0].float().sigmoid()            # (Q, Hm, Wm)
+            cls_probs, mask_low = run_model(model, im_v, sc, dev, amp_dtype)  # (Q, 5), (Q, Hm, Wm)
 
             # 1) Stuff Class 1: aggregate at low resolution FIRST, then interpolate 1 single map
             c0_p = cls_probs[:, 0]
@@ -237,19 +233,31 @@ def fuse_to_panoptic(
     return pred_pan, pred_id2cat
 
 
+def group_ckpts_by_fold(ckpt_paths, val_fold: int = -1):
+    """Map fold -> checkpoints using the `_f<N>` suffix of each checkpoint's run directory."""
+    fold_to_ckpts = {}
+    for p in ckpt_paths:
+        run_dir = os.path.basename(os.path.dirname(os.path.abspath(p)))
+        match = re.search(r"_f(\d+)$", run_dir)
+        fold = int(match.group(1)) if match else None
+        if val_fold >= 0:
+            if fold is not None and fold != val_fold:
+                raise ValueError(f"{p} belongs to fold {fold}, but --val_fold is {val_fold}")
+            fold = val_fold
+        elif fold is None:
+            raise ValueError(f"Cannot read fold from {p}: run dir must end in _f<N>, or pass --val_fold")
+        fold_to_ckpts.setdefault(fold, []).append(p)
+    return dict(sorted(fold_to_ckpts.items()))
+
+
 def tune_oof_thresholds(args, dev, amp_dtype):
     """Coordinate-ascent threshold tuning strictly on Val-Corrupted OOF PQ."""
     ann_df = pd.read_csv(os.path.join(args.data_dir, "train", "annotation.csv"))
     folds_df = pd.read_csv(args.folds_csv).set_index("image_id")
     img_dir = os.path.join(args.data_dir, "train", "images")
 
-    # Expect ckpts ordered by fold (or single fold via --val_fold)
-    fold_to_ckpts = {}
-    if args.val_fold >= 0:
-        fold_to_ckpts[args.val_fold] = args.ckpts
-    else:
-        for f_idx, p in enumerate(args.ckpts):
-            fold_to_ckpts[f_idx] = [p]
+    fold_to_ckpts = group_ckpts_by_fold(args.ckpts, args.val_fold)
+    print(f"OOF folds: { {f: len(c) for f, c in fold_to_ckpts.items()} }", flush=True)
 
     cached = []
     for f, ckpts in fold_to_ckpts.items():
