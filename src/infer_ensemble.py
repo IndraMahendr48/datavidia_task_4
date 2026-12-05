@@ -31,7 +31,7 @@ from metrics import (  # noqa: E402
     segments_to_panoptic,
     validate_submission,
 )
-from train_m2f import build_mask2former, load_rgb_image, normalize_image  # noqa: E402
+from train_m2f import build_mask2former, load_cached_sample, load_rgb_image, normalize_image  # noqa: E402
 
 
 def load_models(ckpt_paths, dev, amp_dtype=torch.bfloat16):
@@ -136,34 +136,23 @@ def extract_ensemble_raw(
     return stuff_acc / float(n_total), thing_pool, n_total, (h, w)
 
 
-def fuse_to_panoptic(
-    stuff_prob: np.ndarray,
+def cluster_thing_pool(
     thing_pool: list,
     n_total: int,
-    orig_hw=None,
-    resize_out: bool = True,
-    score_thresh=(0.35, 0.35, 0.48, 0.35),
+    min_keep_score: float = 0.15,
     mask_thresh: float = 0.50,
     iou_cluster: float = 0.50,
-    min_area=(150, 25, 45, 20),
-    overlap_keep: float = 0.50,
 ):
-    """Weighted Mask Fusion (WBF for panoptic masks) -> non-overlapping (pred_pan, pred_id2cat)."""
-    wh, ww = stuff_prob.shape
-    oh, ow = orig_hw if orig_hw is not None else (wh, ww)
-    area_scale = (wh * ww) / float(max(1, oh * ow))
-    w_min_area = [max(4, int(round(a * area_scale))) for a in min_area]
-    # Cluster & fuse overlapping thing masks per class
-    fused_things = []
+    """Pre-cluster overlapping thing masks per class ONCE (independent of score_thresh & min_area).
+    Returns sorted list of (cid, fused_sc, bin_mask_bool, orig_area).
+    """
+    clustered = []
     for cid in (2, 3, 4):
         cands = [x for x in thing_pool if x[0] == cid]
         if not cands:
             continue
         cands.sort(key=lambda x: -x[1])
-        # Precompute binary masks & bboxes for fast IoU gating
-        bin_masks = []
-        bboxes = []
-        areas = []
+        bin_masks, bboxes, areas = [], [], []
         for _, _, m in cands:
             bm = m >= mask_thresh
             ys, xs = np.nonzero(bm)
@@ -202,20 +191,40 @@ def fuse_to_panoptic(
                     sum_m += cands[j][2].astype(np.float32) * sc_j
 
             fused_sc = sum_sc / float(n_total)
-            if fused_sc < score_thresh[cid - 1]:
+            if fused_sc < min_keep_score:
                 continue
             fused_m = sum_m / max(1e-6, sum_sc)
-            fused_things.append((cid, fused_sc, fused_m))
+            bm = fused_m >= mask_thresh
+            orig_a = int(bm.sum())
+            if orig_a > 0:
+                clustered.append((cid, fused_sc, bm, orig_a))
 
-    # Paint Things onto non-overlapping canvas (highest confidence first)
-    fused_things.sort(key=lambda x: -x[1])
+    clustered.sort(key=lambda x: -x[1])
+    return clustered
+
+
+def paint_from_clusters(
+    stuff_prob: np.ndarray,
+    clustered_things: list,
+    orig_hw=None,
+    resize_out: bool = True,
+    score_thresh=(0.35, 0.35, 0.48, 0.35),
+    min_area=(150, 25, 45, 20),
+    overlap_keep: float = 0.50,
+):
+    """Fast O(K) panoptic painting from pre-clustered things (<1ms/image)."""
+    wh, ww = stuff_prob.shape
+    oh, ow = orig_hw if orig_hw is not None else (wh, ww)
+    area_scale = (wh * ww) / float(max(1, oh * ow))
+    w_min_area = [max(4, int(round(a * area_scale))) for a in min_area]
+
     pred_pan = np.zeros((wh, ww), dtype=np.int32)
     pred_id2cat = {}
     next_id = 2
 
-    for cid, sc, m in fused_things:
-        bm = m >= mask_thresh
-        orig_a = int(bm.sum())
+    for cid, sc, bm, orig_a in clustered_things:
+        if sc < score_thresh[cid - 1]:
+            continue
         if orig_a < w_min_area[cid - 1]:
             continue
         avail = bm & (pred_pan == 0)
@@ -226,7 +235,6 @@ def fuse_to_panoptic(
         pred_id2cat[next_id] = cid
         next_id += 1
 
-    # Paint Stuff Class 1 (Alfa) on remaining pixels
     stuff_m = (stuff_prob >= score_thresh[0]) & (pred_pan == 0)
     if int(stuff_m.sum()) >= w_min_area[0]:
         pred_pan[stuff_m] = 1
@@ -237,11 +245,40 @@ def fuse_to_panoptic(
     return pred_pan, pred_id2cat
 
 
+def fuse_to_panoptic(
+    stuff_prob: np.ndarray,
+    thing_pool: list,
+    n_total: int,
+    orig_hw=None,
+    resize_out: bool = True,
+    score_thresh=(0.35, 0.35, 0.48, 0.35),
+    mask_thresh: float = 0.50,
+    iou_cluster: float = 0.50,
+    min_area=(150, 25, 45, 20),
+    overlap_keep: float = 0.50,
+):
+    """Weighted Mask Fusion (WBF for panoptic masks) -> non-overlapping (pred_pan, pred_id2cat)."""
+    min_sc = min(score_thresh[1], score_thresh[2], score_thresh[3])
+    clustered = cluster_thing_pool(
+        thing_pool, n_total, min_keep_score=min_sc, mask_thresh=mask_thresh, iou_cluster=iou_cluster
+    )
+    return paint_from_clusters(
+        stuff_prob,
+        clustered,
+        orig_hw=orig_hw,
+        resize_out=resize_out,
+        score_thresh=score_thresh,
+        min_area=min_area,
+        overlap_keep=overlap_keep,
+    )
+
+
 def tune_oof_thresholds(args, dev, amp_dtype):
-    """Coordinate-ascent threshold tuning strictly on Val-Corrupted OOF PQ."""
+    """Fast coordinate-ascent threshold tuning strictly on Val-Corrupted OOF PQ."""
     ann_df = pd.read_csv(os.path.join(args.data_dir, "train", "annotation.csv"))
     folds_df = pd.read_csv(args.folds_csv).set_index("image_id")
     img_dir = os.path.join(args.data_dir, "train", "images")
+    ssd_gt_dir = "/content/cache_task4/gt_1280"
 
     # Expect ckpts ordered by fold (or single fold via --val_fold)
     fold_to_ckpts = {}
@@ -252,27 +289,35 @@ def tune_oof_thresholds(args, dev, amp_dtype):
             fold_to_ckpts[f_idx] = [p]
 
     cached = []
+    t_start = time.time()
     for f, ckpts in fold_to_ckpts.items():
         models = load_models(ckpts, dev, amp_dtype=amp_dtype)
         val_rows = [r for _, r in ann_df.iterrows() if int(folds_df.loc[r["image_id"], "fold"]) == f]
         for idx, row in enumerate(val_rows):
-            segs = json.loads(row["segments"])
-            exp_hw = tuple(segs[0]["segmentation"]["size"]) if segs else None
-            im = load_rgb_image(find_image_path(img_dir, row["image_id"]), expected_hw=exp_hw)
-            h, w = im.shape[:2]
-            gt_pan, gt_id2cat = segments_to_panoptic(segs, h, w)
+            img_id = row["image_id"]
+            cpath = os.path.join(ssd_gt_dir, f"{img_id}.npz")
+            if os.path.exists(cpath):
+                im, gt_pan, gt_id2cat = load_cached_sample({"cache_path": cpath})
+            else:
+                segs = json.loads(row["segments"])
+                exp_hw = tuple(segs[0]["segmentation"]["size"]) if segs else None
+                im = load_rgb_image(find_image_path(img_dir, img_id), expected_hw=exp_hw)
+                h, w = im.shape[:2]
+                gt_pan, gt_id2cat = segments_to_panoptic(segs, h, w)
+
             c_im, c_gt_pan = apply_val_corruption(im, gt_pan, idx)
             s_prob, t_pool, n_tot, orig_hw = extract_ensemble_raw(
                 models, c_im, scales=args.scales, hflip=args.hflip, rot180=args.rot180,
                 max_work_side=640, dev=dev, amp_dtype=amp_dtype,
             )
-            # Downsample GT to match working resolution for fast, low-RAM OOF tuning
+            # Pre-cluster ONCE per image so coordinate ascent runs 100x faster!
+            clustered = cluster_thing_pool(t_pool, n_tot, min_keep_score=0.18)
             wh, ww = s_prob.shape
             c_gt_small = cv2.resize(c_gt_pan, (ww, wh), interpolation=cv2.INTER_NEAREST)
-            # Only keep gt_id2cat entries still present after downsampling
             present_ids = set(np.unique(c_gt_small).tolist())
             gt_id2cat_s = {k: v for k, v in gt_id2cat.items() if k in present_ids}
-            cached.append((s_prob, t_pool, n_tot, orig_hw, c_gt_small, gt_id2cat_s))
+            cached.append((s_prob, clustered, orig_hw, c_gt_small, gt_id2cat_s))
+        print(f"  [OOF] Fold {f} cached ({len(val_rows)} imgs, elapsed {time.time() - t_start:.1f}s)", flush=True)
         del models
         if dev.startswith("cuda"):
             torch.cuda.empty_cache()
@@ -282,16 +327,19 @@ def tune_oof_thresholds(args, dev, amp_dtype):
 
     def eval_cfg(th, ma):
         pqs = []
-        for s_prob, t_pool, n_tot, orig_hw, gt_pan, gt_id2cat in cached:
-            pp, pid = fuse_to_panoptic(s_prob, t_pool, n_tot, orig_hw=orig_hw, resize_out=False, score_thresh=th, min_area=ma)
+        for s_prob, clustered, orig_hw, gt_pan, gt_id2cat in cached:
+            pp, pid = paint_from_clusters(
+                s_prob, clustered, orig_hw=orig_hw, resize_out=False, score_thresh=th, min_area=ma
+            )
             pq, _ = compute_image_pq(pp, pid, gt_pan, gt_id2cat)
             pqs.append(pq)
         return float(np.mean(pqs))
 
+    t_opt = time.time()
     best_pq = eval_cfg(best_th, best_ma)
     print(f"Initial OOF Corrupted PQ: {best_pq:.4f} (th={best_th}, ma={best_ma})", flush=True)
 
-    # Coordinate ascent over per-class thresholds
+    # Coordinate ascent over per-class thresholds (super fast on pre-clustered masks!)
     for c_idx in range(4):
         grid = [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.62, 0.70]
         for val in grid:
@@ -313,6 +361,7 @@ def tune_oof_thresholds(args, dev, amp_dtype):
                 best_ma = cand_ma
                 print(f"  Improved c{c_idx + 1} min_area={val} -> OOF PQ={best_pq:.4f}", flush=True)
 
+    print(f"Coordinate ascent finished in {time.time() - t_opt:.1f}s!", flush=True)
     out_cfg = {"score_thresh": best_th, "min_area": best_ma, "oof_corrupted_pq": best_pq}
     with open(args.out_thresh, "w") as f:
         json.dump(out_cfg, f, indent=2)
