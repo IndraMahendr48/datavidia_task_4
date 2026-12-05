@@ -33,7 +33,13 @@ from metrics import (  # noqa: E402
     segments_to_panoptic,
     validate_submission,
 )
-from train_m2f import build_mask2former, load_cached_sample, load_rgb_image, normalize_image  # noqa: E402
+from train_m2f import (  # noqa: E402
+    build_mask2former,
+    load_cached_sample,
+    load_rgb_image,
+    normalize_image,
+    prepare_ssd_cache,
+)
 
 
 def load_models(ckpt_paths, dev, amp_dtype=torch.bfloat16):
@@ -128,12 +134,14 @@ def extract_ensemble_raw(
                     sel_up = torch.flip(sel_up, dims=[-2, -1])
                 if do_hflip:
                     sel_up = torch.flip(sel_up, dims=[-1])
-                sel_np = sel_up.cpu().numpy().astype(np.float16)
-                for idx_k, (cid, score) in enumerate(keep_info):
-                    m_np = sel_np[idx_k]
-                    if int((m_np >= 0.45).sum()) < 6:
-                        continue
-                    thing_pool.append((cid, score, m_np))
+                # Filter tiny masks & quantize to uint8 (0..255) ON GPU -> 4x less PCIe & 20-40x faster CPU ops!
+                valid_mask = (sel_up >= 0.45).sum(dim=(1, 2)) >= 6
+                valid_idx = torch.nonzero(valid_mask, as_tuple=False).flatten().tolist()
+                if valid_idx:
+                    sel_u8 = (sel_up[valid_idx] * 255.0).clamp(0.0, 255.0).to(torch.uint8).cpu().numpy()
+                    for j_u8, idx_k in enumerate(valid_idx):
+                        cid, score = keep_info[idx_k]
+                        thing_pool.append((cid, score, sel_u8[j_u8]))
 
     return stuff_acc / float(n_total), thing_pool, n_total, (h, w)
 
@@ -150,6 +158,7 @@ def cluster_thing_pool(
     (~100-500x faster than full-image pairwise mask IoU).
     """
     clustered = []
+    u8_thresh = int(round(mask_thresh * 255.0))
     for cid in (2, 3, 4):
         cands = [x for x in thing_pool if x[0] == cid]
         if not cands:
@@ -157,7 +166,7 @@ def cluster_thing_pool(
         cands.sort(key=lambda x: -x[1])
         bin_masks, bboxes, areas = [], [], []
         for _, _, m in cands:
-            bm = m >= mask_thresh
+            bm = (m >= u8_thresh) if m.dtype == np.uint8 else (m >= mask_thresh)
             area = int(np.count_nonzero(bm))
             if area == 0:
                 bin_masks.append(None)
@@ -219,9 +228,11 @@ def cluster_thing_pool(
                 clustered.append((cid, fused_sc, bm_i, ai))
             else:
                 sum_m = np.zeros_like(cands[i][2], dtype=np.float32)
+                is_u8 = cands[i][2].dtype == np.uint8
                 for idx_m, sc_m in matched:
                     sum_m += cands[idx_m][2].astype(np.float32) * sc_m
-                bm = (sum_m / max(1e-6, sum_sc)) >= mask_thresh
+                thr_val = (u8_thresh if is_u8 else mask_thresh) * max(1e-6, sum_sc)
+                bm = sum_m >= thr_val
                 orig_a = int(np.count_nonzero(bm))
                 if orig_a > 0:
                     clustered.append((cid, fused_sc, bm, orig_a))
@@ -320,6 +331,21 @@ def tune_oof_thresholds(args, dev, amp_dtype):
     oof_ckpt_dir = "/content/cache_task4/oof_cache" if os.path.isdir("/content") else os.path.join(args.data_dir, "_oof_cache")
     os.makedirs(oof_ckpt_dir, exist_ok=True)
     sig_str = f"{args.scales}_{args.hflip}_{args.rot180}"
+
+    # Ensure SSD GT cache (max_side=1280) exists once BEFORE CUDA inference -> avoids 36MP blur/RLE bottleneck!
+    needed_recs = []
+    for _, row in ann_df.iterrows():
+        img_id = row["image_id"]
+        if int(folds_df.loc[img_id, "fold"]) in fold_to_ckpts:
+            cpath = os.path.join(ssd_gt_dir, f"{img_id}.npz")
+            if not os.path.exists(cpath):
+                needed_recs.append({
+                    "image_id": img_id,
+                    "img_path": find_image_path(img_dir, img_id),
+                    "segs": json.loads(row["segments"]),
+                })
+    if needed_recs:
+        prepare_ssd_cache(needed_recs, ssd_gt_dir, max_side=1280, jpg_q=96, tag="oof_gt")
 
     for f, ckpts in fold_to_ckpts.items():
         ckpt_key = hashlib.md5(f"{f}_{ckpts}_{sig_str}".encode()).hexdigest()[:10]
