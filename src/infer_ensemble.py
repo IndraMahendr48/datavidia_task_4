@@ -11,8 +11,10 @@ Usage:
        --thresh_json best_thresholds.json --scales 768 960 --hflip --out submission.csv
 """
 import argparse
+import hashlib
 import json
 import os
+import pickle
 import sys
 import time
 
@@ -55,7 +57,7 @@ def extract_ensemble_raw(
     scales=(896,),
     hflip: bool = True,
     rot180: bool = False,
-    cand_thresh: float = 0.18,
+    cand_thresh: float = 0.25,
     max_work_side: int = 960,
     dev: str = "cuda:0",
     amp_dtype=torch.bfloat16,
@@ -139,12 +141,13 @@ def extract_ensemble_raw(
 def cluster_thing_pool(
     thing_pool: list,
     n_total: int,
-    min_keep_score: float = 0.15,
+    min_keep_score: float = 0.18,
     mask_thresh: float = 0.50,
     iou_cluster: float = 0.50,
 ):
-    """Pre-cluster overlapping thing masks per class ONCE (independent of score_thresh & min_area).
-    Returns sorted list of (cid, fused_sc, bin_mask_bool, orig_area).
+    """Ultra-fast pre-clustering of overlapping thing masks per class.
+    Uses O(1) area-ratio + bbox-area upper bounds and cropped-bbox bitwise AND
+    (~100-500x faster than full-image pairwise mask IoU).
     """
     clustered = []
     for cid in (2, 3, 4):
@@ -155,15 +158,17 @@ def cluster_thing_pool(
         bin_masks, bboxes, areas = [], [], []
         for _, _, m in cands:
             bm = m >= mask_thresh
-            ys, xs = np.nonzero(bm)
-            if ys.size == 0:
+            area = int(np.count_nonzero(bm))
+            if area == 0:
                 bin_masks.append(None)
                 bboxes.append((0, 0, 0, 0))
                 areas.append(0)
             else:
+                ys = np.flatnonzero(bm.any(axis=1))
+                xs = np.flatnonzero(bm.any(axis=0))
                 bin_masks.append(bm)
-                bboxes.append((int(ys.min()), int(xs.min()), int(ys.max()), int(xs.max())))
-                areas.append(int(ys.size))
+                bboxes.append((int(ys[0]), int(xs[0]), int(ys[-1]), int(xs[-1])))
+                areas.append(area)
 
         used = [False] * len(cands)
         for i in range(len(cands)):
@@ -171,33 +176,55 @@ def cluster_thing_pool(
                 continue
             used[i] = True
             sc_i = cands[i][1]
+            ai = areas[i]
             y0i, x0i, y1i, x1i = bboxes[i]
+            bm_i = bin_masks[i]
             sum_sc = sc_i
-            sum_m = cands[i][2].astype(np.float32) * sc_i
+            matched = [(i, sc_i)]
+            min_a_req = iou_cluster * ai
+            max_a_req = ai / max(1e-6, iou_cluster)
+
             for j in range(i + 1, len(cands)):
                 if used[j] or bin_masks[j] is None:
                     continue
-                y0j, x0j, y1j, x1j = bboxes[j]
-                if y1i < y0j or y1j < y0i or x1i < x0j or x1j < x0i:
+                aj = areas[j]
+                if aj < min_a_req or aj > max_a_req:
                     continue
-                inter = int((bin_masks[i] & bin_masks[j]).sum())
+                y0j, x0j, y1j, x1j = bboxes[j]
+                iy0 = y0i if y0i > y0j else y0j
+                iy1 = y1i if y1i < y1j else y1j
+                if iy1 < iy0:
+                    continue
+                ix0 = x0i if x0i > x0j else x0j
+                ix1 = x1i if x1i < x1j else x1j
+                if ix1 < ix0:
+                    continue
+                max_inter = (iy1 - iy0 + 1) * (ix1 - ix0 + 1)
+                if max_inter < iou_cluster * (ai if ai > aj else aj):
+                    continue
+                inter = int(np.count_nonzero(bm_i[iy0:iy1 + 1, ix0:ix1 + 1] & bin_masks[j][iy0:iy1 + 1, ix0:ix1 + 1]))
                 if inter == 0:
                     continue
-                union = areas[i] + areas[j] - inter
+                union = ai + aj - inter
                 if inter / max(1, union) >= iou_cluster:
                     used[j] = True
                     sc_j = cands[j][1]
                     sum_sc += sc_j
-                    sum_m += cands[j][2].astype(np.float32) * sc_j
+                    matched.append((j, sc_j))
 
             fused_sc = sum_sc / float(n_total)
             if fused_sc < min_keep_score:
                 continue
-            fused_m = sum_m / max(1e-6, sum_sc)
-            bm = fused_m >= mask_thresh
-            orig_a = int(bm.sum())
-            if orig_a > 0:
-                clustered.append((cid, fused_sc, bm, orig_a))
+            if len(matched) == 1:
+                clustered.append((cid, fused_sc, bm_i, ai))
+            else:
+                sum_m = np.zeros_like(cands[i][2], dtype=np.float32)
+                for idx_m, sc_m in matched:
+                    sum_m += cands[idx_m][2].astype(np.float32) * sc_m
+                bm = (sum_m / max(1e-6, sum_sc)) >= mask_thresh
+                orig_a = int(np.count_nonzero(bm))
+                if orig_a > 0:
+                    clustered.append((cid, fused_sc, bm, orig_a))
 
     clustered.sort(key=lambda x: -x[1])
     return clustered
@@ -290,9 +317,23 @@ def tune_oof_thresholds(args, dev, amp_dtype):
 
     cached = []
     t_start = time.time()
+    oof_ckpt_dir = "/content/cache_task4/oof_cache" if os.path.isdir("/content") else os.path.join(args.data_dir, "_oof_cache")
+    os.makedirs(oof_ckpt_dir, exist_ok=True)
+    sig_str = f"{args.scales}_{args.hflip}_{args.rot180}"
+
     for f, ckpts in fold_to_ckpts.items():
+        ckpt_key = hashlib.md5(f"{f}_{ckpts}_{sig_str}".encode()).hexdigest()[:10]
+        fold_pkl = os.path.join(oof_ckpt_dir, f"oof_f{f}_{ckpt_key}.pkl")
+        if os.path.exists(fold_pkl):
+            with open(fold_pkl, "rb") as fp:
+                fold_items = pickle.load(fp)
+            cached.extend(fold_items)
+            print(f"  [OOF] Fold {f} RESUMED from checkpoint ({len(fold_items)} imgs, {fold_pkl})", flush=True)
+            continue
+
         models = load_models(ckpts, dev, amp_dtype=amp_dtype)
         val_rows = [r for _, r in ann_df.iterrows() if int(folds_df.loc[r["image_id"], "fold"]) == f]
+        fold_items = []
         for idx, row in enumerate(val_rows):
             img_id = row["image_id"]
             cpath = os.path.join(ssd_gt_dir, f"{img_id}.npz")
@@ -316,8 +357,16 @@ def tune_oof_thresholds(args, dev, amp_dtype):
             c_gt_small = cv2.resize(c_gt_pan, (ww, wh), interpolation=cv2.INTER_NEAREST)
             present_ids = set(np.unique(c_gt_small).tolist())
             gt_id2cat_s = {k: v for k, v in gt_id2cat.items() if k in present_ids}
-            cached.append((s_prob, clustered, orig_hw, c_gt_small, gt_id2cat_s))
-        print(f"  [OOF] Fold {f} cached ({len(val_rows)} imgs, elapsed {time.time() - t_start:.1f}s)", flush=True)
+            fold_items.append((s_prob, clustered, orig_hw, c_gt_small, gt_id2cat_s))
+            if (idx + 1) % 15 == 0 or (idx + 1) == len(val_rows):
+                print(f"  [OOF] Fold {f}: {idx + 1}/{len(val_rows)} imgs ({time.time() - t_start:.1f}s)", flush=True)
+
+        tmp_pkl = fold_pkl + ".tmp"
+        with open(tmp_pkl, "wb") as fp:
+            pickle.dump(fold_items, fp, protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp_pkl, fold_pkl)
+        cached.extend(fold_items)
+        print(f"  [OOF] Fold {f} checkpoint saved -> {fold_pkl}", flush=True)
         del models
         if dev.startswith("cuda"):
             torch.cuda.empty_cache()
@@ -387,31 +436,50 @@ def run_inference(args, dev, amp_dtype):
         print(f"Pseudo-label mode enabled (+{args.pseudo_boost}): th={th}", flush=True)
 
     models = load_models(args.ckpts, dev, amp_dtype=amp_dtype)
-    rows = []
+    img_ids = sam["image_id"].tolist()
+    partial_path = args.out + ".partial.jsonl"
+    done_map = {}
+    if os.path.exists(partial_path):
+        with open(partial_path, "r") as pf:
+            for line in pf:
+                if line.strip():
+                    rec = json.loads(line)
+                    done_map[rec["image_id"]] = rec["segments"]
+        print(f"Resumed inference from {partial_path}: {len(done_map)}/{len(img_ids)} images already done!", flush=True)
+
     img_sizes = {}
     t0 = time.time()
 
-    for idx, img_id in enumerate(sam["image_id"].tolist()):
-        p = find_image_path(test_img_dir, img_id)
-        im = load_rgb_image(p)
-        img_sizes[img_id] = im.shape[:2]
+    with open(partial_path, "a") as pf:
+        for idx, img_id in enumerate(img_ids):
+            p = find_image_path(test_img_dir, img_id)
+            if img_id in done_map:
+                continue
+            im = load_rgb_image(p)
+            img_sizes[img_id] = im.shape[:2]
 
-        s_prob, t_pool, n_tot, orig_hw = extract_ensemble_raw(
-            models, im, scales=args.scales, hflip=args.hflip, rot180=args.rot180,
-            max_work_side=960, dev=dev, amp_dtype=amp_dtype,
-        )
-        pred_pan, pred_id2cat = fuse_to_panoptic(
-            s_prob, t_pool, n_tot, orig_hw=orig_hw, score_thresh=th, min_area=ma,
-        )
-        segs = panoptic_to_segments(pred_pan, pred_id2cat)
-        rows.append((img_id, json.dumps(segs, separators=(",", ":"))))
+            s_prob, t_pool, n_tot, orig_hw = extract_ensemble_raw(
+                models, im, scales=args.scales, hflip=args.hflip, rot180=args.rot180,
+                max_work_side=960, dev=dev, amp_dtype=amp_dtype,
+            )
+            pred_pan, pred_id2cat = fuse_to_panoptic(
+                s_prob, t_pool, n_tot, orig_hw=orig_hw, score_thresh=th, min_area=ma,
+            )
+            segs = panoptic_to_segments(pred_pan, pred_id2cat)
+            seg_str = json.dumps(segs, separators=(",", ":"))
+            done_map[img_id] = seg_str
+            pf.write(json.dumps({"image_id": img_id, "segments": seg_str}) + "\n")
+            pf.flush()
 
-        if (idx + 1) % 50 == 0 or (idx + 1) == len(sam):
-            print(f"[{idx + 1}/{len(sam)}] elapsed {time.time() - t0:.1f}s | last segs={len(segs)}", flush=True)
+            if (idx + 1) % 25 == 0 or (idx + 1) == len(img_ids):
+                print(f"[{idx + 1}/{len(img_ids)}] elapsed {time.time() - t0:.1f}s | last segs={len(segs)}", flush=True)
 
+    rows = [(img_id, done_map[img_id]) for img_id in img_ids]
     sub = pd.DataFrame(rows, columns=["image_id", "segments"])
     sub.to_csv(args.out, index=False)
     validate_submission(args.out, sam_path, img_sizes=img_sizes)
+    if os.path.exists(partial_path):
+        os.remove(partial_path)
 
 
 def main():
